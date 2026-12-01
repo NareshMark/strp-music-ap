@@ -68,6 +68,7 @@ app.get('/stream', (req, res) => {
     res.setHeader('Transfer-Encoding', 'chunked');
 
     const ytdlp = spawn('yt-dlp', [
+        '--extractor-args', 'youtube:player_client=android',
         '-f', 'bestaudio',
         '--no-playlist',
         '-o', '-',
