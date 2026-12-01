@@ -1,0 +1,13 @@
+{
+  "name": "strp-music-api",
+  "version": "1.0.0",
+  "description": "YouTube Music Search & Stream API for SA-MP / open.mp",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "youtube-sr": "^4.3.4"
+  }
+}
