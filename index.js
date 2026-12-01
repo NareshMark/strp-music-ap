@@ -1,5 +1,6 @@
 const express = require('express');
 const { spawn } = require('child_process');
+const { Readable } = require('stream');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -57,7 +58,23 @@ function searchSoundCloud(query) {
     });
 }
 
-// Search songs via SoundCloud
+function getDirectMp3Url(trackUrl) {
+    return new Promise((resolve) => {
+        const ytdlp = spawn('yt-dlp', [
+            '--no-warnings',
+            '-f', 'http_mp3_1_0/http_mp3_128/best[ext=mp3]',
+            '-g',
+            trackUrl
+        ]);
+        let out = '';
+        ytdlp.stdout.on('data', (d) => { out += d.toString(); });
+        ytdlp.on('close', (code) => {
+            const url = out.trim().split('\n')[0];
+            resolve(code === 0 && url && url.startsWith('http') ? url : null);
+        });
+    });
+}
+
 app.get('/search', async (req, res) => {
     const query = (req.query.q || '').trim();
     if (!query) {
@@ -81,40 +98,73 @@ app.get('/test', async (req, res) => {
         const lines = await searchSoundCloud('anirudh');
         const firstId = lines[0].split('|')[1];
         const trackUrl = scUrlCache.get(firstId);
-        const ytdlp = spawn('yt-dlp', ['-g', '-f', 'bestaudio', trackUrl]);
-        let out = '', err = '';
-        ytdlp.stdout.on('data', (d) => { out += d.toString(); });
-        ytdlp.stderr.on('data', (d) => { err += d.toString(); });
-        ytdlp.on('close', (code) => {
-            res.type('text/plain').send(`trackUrl=${trackUrl}\ncode=${code}\nout=${out}\nerr=${err}`);
-        });
+        const directMp3 = await getDirectMp3Url(trackUrl);
+        res.type('text/plain').send(`trackUrl=${trackUrl}\ndirectMp3=${directMp3}`);
     } catch (err) {
         res.type('text/plain').send(`ERR: ${err.message}`);
     }
 });
 
-// Stream audio as MP3 using yt-dlp + ffmpeg so SA-MP BASS engine plays any song reliably.
-app.get('/stream', (req, res) => {
-    const id = (req.query.id || '').trim();
+async function handleStream(id, req, res) {
     const trackUrl = scUrlCache.get(id);
     if (!trackUrl) {
         return res.status(404).send('Track expired, please search again');
     }
 
+    // Try progressive MP3 first (instant start + Content-Length, works on PC SA-MP BASS)
+    const directMp3 = await getDirectMp3Url(trackUrl);
+    if (directMp3) {
+        const upstream = await fetch(directMp3, {
+            headers: req.headers.range ? { Range: req.headers.range } : {}
+        });
+        if (upstream.ok && upstream.body) {
+            res.status(upstream.status);
+            res.setHeader('Content-Type', 'audio/mpeg');
+            const len = upstream.headers.get('content-length');
+            if (len) res.setHeader('Content-Length', len);
+            const cr = upstream.headers.get('content-range');
+            if (cr) res.setHeader('Content-Range', cr);
+            res.setHeader('Accept-Ranges', 'bytes');
+
+            const nodeStream = Readable.fromWeb(upstream.body);
+            nodeStream.pipe(res);
+            req.on('close', () => nodeStream.destroy());
+            return;
+        }
+    }
+
+    // Fallback: transcode HLS/m3u8 to MP3 with Shoutcast-compatible headers
     res.setHeader('Content-Type', 'audio/mpeg');
-    res.setHeader('Transfer-Encoding', 'chunked');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('icy-name', 'STRP Music');
 
     const ytdlp = spawn('yt-dlp', ['-f', 'bestaudio', '-o', '-', trackUrl]);
     const ffmpeg = spawn('ffmpeg', ['-i', 'pipe:0', '-f', 'mp3', '-ab', '128k', '-vn', 'pipe:1']);
 
     ytdlp.stdout.pipe(ffmpeg.stdin);
     ffmpeg.stdout.pipe(res);
-    ytdlp.stderr.on('data', (d) => console.error('yt-dlp:', d.toString()));
+    ytdlp.stderr.on('data', () => {});
     ffmpeg.stderr.on('data', () => {});
 
     req.on('close', () => {
         ytdlp.kill('SIGKILL');
         ffmpeg.kill('SIGKILL');
+    });
+}
+
+app.get('/stream', (req, res) => {
+    const id = (req.query.id || '').trim();
+    handleStream(id, req, res).catch((err) => {
+        console.error('Stream error:', err.message);
+        if (!res.headersSent) res.status(500).send('Stream error');
+    });
+});
+
+app.get('/play/:id.mp3', (req, res) => {
+    const id = (req.params.id || '').trim();
+    handleStream(id, req, res).catch((err) => {
+        console.error('Play error:', err.message);
+        if (!res.headersSent) res.status(500).send('Stream error');
     });
 });
 
