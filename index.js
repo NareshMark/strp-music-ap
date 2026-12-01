@@ -158,7 +158,39 @@ async function handleStream(rawId, req, res) {
         return res.status(400).send('Invalid YouTube ID');
     }
 
-    // 1. Try fast ANDROID_VR first (~200ms)
+    // 1. RapidAPI YouTube MP3 (youtube-mp36) if RAPIDAPI_KEY is set
+    const rapidKey = (process.env.RAPIDAPI_KEY || '').trim();
+    if (rapidKey) {
+        const apiResp = await fetch(`https://youtube-mp36.p.rapidapi.com/dl?id=${encodeURIComponent(id)}`, {
+            headers: {
+                'x-rapidapi-key': rapidKey,
+                'x-rapidapi-host': 'youtube-mp36.p.rapidapi.com'
+            }
+        });
+        const data = await apiResp.json();
+        if (data && data.status === 'ok' && data.link) {
+            const upstream = await fetch(data.link, {
+                headers: req.headers.range ? { Range: req.headers.range } : {}
+            });
+            if (upstream.ok && upstream.body) {
+                res.status(upstream.status);
+                res.setHeader('Content-Type', 'audio/mpeg');
+                const len = upstream.headers.get('content-length');
+                if (len) res.setHeader('Content-Length', len);
+                const cr = upstream.headers.get('content-range');
+                if (cr) res.setHeader('Content-Range', cr);
+                res.setHeader('Accept-Ranges', 'bytes');
+
+                const nodeStream = Readable.fromWeb(upstream.body);
+                nodeStream.pipe(res);
+                req.on('close', () => nodeStream.destroy());
+                return;
+            }
+        }
+        return res.status(502).send(`RapidAPI error: ${data?.msg || data?.status || 'failed'}`);
+    }
+
+    // 2. Try fast ANDROID_VR first (~200ms)
     const vrUrl = await tryFastVR(id);
     if (vrUrl) {
         const upstream = await fetch(vrUrl);
