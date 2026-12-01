@@ -137,7 +137,7 @@ app.get('/test', async (req, res) => {
     const id = (req.query.id || 'DQgIut9r0JE').trim();
     const start = Date.now();
     const cookieLoaded = prepareCookiesFile();
-    const args = ['--no-warnings', '--no-playlist', '-g', '-f', 'ba/b'];
+    const args = ['--no-warnings', '--no-playlist', '--extractor-args', 'youtube:player_client=tv,web', '-g'];
     if (cookieLoaded) args.push('--cookies', COOKIES_PATH);
     args.push(`https://www.youtube.com/watch?v=${id}`);
 
@@ -199,7 +199,7 @@ async function handleStream(rawId, req, res) {
         '--cookies', COOKIES_PATH,
         '--no-warnings',
         '--no-playlist',
-        '-f', 'ba/b',
+        '--extractor-args', 'youtube:player_client=tv,web',
         '-o', '-',
         `https://www.youtube.com/watch?v=${id}`
     ]);
