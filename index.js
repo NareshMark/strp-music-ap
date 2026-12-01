@@ -56,6 +56,22 @@ app.get('/search', (req, res) => {
     });
 });
 
+// Debug endpoint to see yt-dlp stderr on Render
+app.get('/test', (req, res) => {
+    const id = (req.query.id || 'UDOIFBU543k').trim();
+    const ytdlp = spawn('yt-dlp', [
+        '--extractor-args', 'youtube:player_client=tv,ios,mweb',
+        '-g', '-f', 'bestaudio',
+        `https://www.youtube.com/watch?v=${id}`
+    ]);
+    let out = '', err = '';
+    ytdlp.stdout.on('data', (d) => { out += d.toString(); });
+    ytdlp.stderr.on('data', (d) => { err += d.toString(); });
+    ytdlp.on('close', (code) => {
+        res.type('text/plain').send(`code=${code}\nstdout=${out}\nstderr=${err}`);
+    });
+});
+
 // Stream audio as MP3 using yt-dlp + ffmpeg so SA-MP BASS engine plays any song reliably.
 app.get('/stream', (req, res) => {
     const id = (req.query.id || '').trim();
@@ -68,7 +84,7 @@ app.get('/stream', (req, res) => {
     res.setHeader('Transfer-Encoding', 'chunked');
 
     const ytdlp = spawn('yt-dlp', [
-        '--extractor-args', 'youtube:player_client=android',
+        '--extractor-args', 'youtube:player_client=tv,ios,mweb',
         '-f', 'bestaudio',
         '--no-playlist',
         '-o', '-',
@@ -86,7 +102,7 @@ app.get('/stream', (req, res) => {
     ytdlp.stdout.pipe(ffmpeg.stdin);
     ffmpeg.stdout.pipe(res);
 
-    ytdlp.stderr.on('data', () => {});
+    ytdlp.stderr.on('data', (d) => console.error('yt-dlp:', d.toString()));
     ffmpeg.stderr.on('data', () => {});
 
     req.on('close', () => {
