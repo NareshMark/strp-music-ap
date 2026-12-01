@@ -4,111 +4,117 @@ const { spawn } = require('child_process');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.get('/', (req, res) => res.send('STRP Music API is running!'));
+function formatDuration(sec) {
+    const s = parseInt(sec, 10) || 0;
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${r < 10 ? '0' : ''}${r}`;
+}
 
-// Search YouTube using yt-dlp (more reliable than scraping libraries)
-app.get('/search', (req, res) => {
+function decodeHtml(str) {
+    return (str || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&amp;/g, '&')
+        .replace(/&#039;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>');
+}
+
+app.get('/', (req, res) => res.send('STRP Music API (JioSaavn) is running!'));
+
+// Search songs via JioSaavn (Tamil, Hindi, English, etc.)
+app.get('/search', async (req, res) => {
     const query = (req.query.q || '').trim();
     if (!query) {
         return res.status(400).send('ERR|Missing query');
     }
 
-    const ytdlp = spawn('yt-dlp', [
-        '--flat-playlist',
-        '--dump-json',
-        '--no-warnings',
-        `ytsearch10:${query}`
-    ]);
+    try {
+        const url = `https://www.jiosaavn.com/api.php?__call=search.getResults&p=1&n=10&q=${encodeURIComponent(query)}&_format=json&_marker=0&ctx=web6dot0`;
+        const resp = await fetch(url);
+        const data = await resp.json();
+        const results = data.results || [];
 
-    let out = '';
-    let errOut = '';
-
-    ytdlp.stdout.on('data', (chunk) => { out += chunk.toString(); });
-    ytdlp.stderr.on('data', (chunk) => { errOut += chunk.toString(); });
-
-    ytdlp.on('close', (code) => {
-        if (code !== 0 && !out.trim()) {
-            console.error('yt-dlp search error:', errOut);
-            return res.status(500).send('ERR|Search failed');
-        }
-
-        const lines = out
-            .trim()
-            .split('\n')
-            .map((line) => {
-                try {
-                    const v = JSON.parse(line);
-                    const cleanTitle = (v.title || 'Unknown')
-                        .replace(/[|\r\n~]/g, ' ')
-                        .slice(0, 64);
-                    const dur = v.duration_string || '0:00';
-                    return `${cleanTitle} (${dur})|${v.id}`;
-                } catch {
-                    return null;
-                }
-            })
-            .filter(Boolean);
-
-        if (lines.length === 0) {
+        if (results.length === 0) {
             return res.send('NONE');
         }
+
+        const lines = results.slice(0, 10).map((s) => {
+            const title = decodeHtml(s.song || s.title || 'Unknown')
+                .replace(/[|\r\n~]/g, ' ')
+                .slice(0, 64);
+            const dur = formatDuration(s.duration);
+            return `${title} (${dur})|${s.id}`;
+        });
+
         res.type('text/plain').send(lines.join('\n'));
-    });
+    } catch (err) {
+        console.error('Search error:', err.message);
+        res.status(500).send('ERR|Search failed');
+    }
 });
 
-// Debug endpoint to see yt-dlp stderr on Render
-app.get('/test', (req, res) => {
-    const id = (req.query.id || 'UDOIFBU543k').trim();
-    const ytdlp = spawn('yt-dlp', [
-        '--extractor-args', 'youtube:player_client=tv,ios,mweb',
-        '-g', '-f', 'bestaudio',
-        `https://www.youtube.com/watch?v=${id}`
-    ]);
-    let out = '', err = '';
-    ytdlp.stdout.on('data', (d) => { out += d.toString(); });
-    ytdlp.stderr.on('data', (d) => { err += d.toString(); });
-    ytdlp.on('close', (code) => {
-        res.type('text/plain').send(`code=${code}\nstdout=${out}\nstderr=${err}`);
-    });
-});
-
-// Stream audio as MP3 using yt-dlp + ffmpeg so SA-MP BASS engine plays any song reliably.
-app.get('/stream', (req, res) => {
-    const id = (req.query.id || '').trim();
-    if (!/^[a-zA-Z0-9_-]{6,15}$/.test(id)) {
-        return res.status(400).send('Invalid video ID');
+async function getJioSaavnStreamUrl(id) {
+    const detailsUrl = `https://www.jiosaavn.com/api.php?__call=song.getDetails&cc=in&_marker=0&_format=json&pids=${encodeURIComponent(id)}`;
+    const detailsResp = await fetch(detailsUrl);
+    const details = await detailsResp.json();
+    const song = details[id];
+    if (!song || !song.encrypted_media_url) {
+        return null;
     }
 
-    const url = `https://www.youtube.com/watch?v=${id}`;
-    res.setHeader('Content-Type', 'audio/mpeg');
-    res.setHeader('Transfer-Encoding', 'chunked');
+    const authApi = `https://www.jiosaavn.com/api.php?__call=song.generateAuthToken&url=${encodeURIComponent(song.encrypted_media_url)}&bitrate=128&api_version=4&_format=json&ctx=web6dot0&_marker=0`;
+    const authResp = await fetch(authApi);
+    const authData = await authResp.json();
+    return authData.auth_url || null;
+}
 
-    const ytdlp = spawn('yt-dlp', [
-        '--extractor-args', 'youtube:player_client=tv,ios,mweb',
-        '-f', 'bestaudio',
-        '--no-playlist',
-        '-o', '-',
-        url
-    ]);
+app.get('/test', async (req, res) => {
+    const id = (req.query.id || 'qbQ0IFxj').trim();
+    try {
+        const streamUrl = await getJioSaavnStreamUrl(id);
+        res.type('text/plain').send(streamUrl ? `OK: ${streamUrl}` : 'ERR: No stream URL');
+    } catch (err) {
+        res.type('text/plain').send(`ERR: ${err.message}`);
+    }
+});
 
-    const ffmpeg = spawn('ffmpeg', [
-        '-i', 'pipe:0',
-        '-f', 'mp3',
-        '-ab', '128k',
-        '-vn',
-        'pipe:1'
-    ]);
+// Stream audio as MP3 using ffmpeg so SA-MP BASS engine plays any song reliably.
+app.get('/stream', async (req, res) => {
+    const id = (req.query.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,20}$/.test(id)) {
+        return res.status(400).send('Invalid song ID');
+    }
 
-    ytdlp.stdout.pipe(ffmpeg.stdin);
-    ffmpeg.stdout.pipe(res);
+    try {
+        const audioUrl = await getJioSaavnStreamUrl(id);
+        if (!audioUrl) {
+            return res.status(404).send('Song not found');
+        }
 
-    ytdlp.stderr.on('data', (d) => console.error('yt-dlp:', d.toString()));
-    ffmpeg.stderr.on('data', () => {});
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Transfer-Encoding', 'chunked');
 
-    req.on('close', () => {
-        ytdlp.kill('SIGKILL');
-        ffmpeg.kill('SIGKILL');
-    });
+        const ffmpeg = spawn('ffmpeg', [
+            '-i', audioUrl,
+            '-f', 'mp3',
+            '-ab', '128k',
+            '-vn',
+            'pipe:1'
+        ]);
+
+        ffmpeg.stdout.pipe(res);
+        ffmpeg.stderr.on('data', () => {});
+
+        req.on('close', () => {
+            ffmpeg.kill('SIGKILL');
+        });
+    } catch (err) {
+        console.error('Stream error:', err.message);
+        if (!res.headersSent) {
+            res.status(500).send('Stream error');
+        }
+    }
 });
 
 app.listen(PORT, '0.0.0.0', () => {
