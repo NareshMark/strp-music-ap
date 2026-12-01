@@ -1,38 +1,59 @@
 const express = require('express');
 const { spawn } = require('child_process');
-const YouTube = require('youtube-sr').default;
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Search YouTube and return plain text lines: "Title (Duration)|VideoID"
-// Easy for SA-MP Pawn HTTP() to parse without a JSON library.
-app.get('/search', async (req, res) => {
+app.get('/', (req, res) => res.send('STRP Music API is running!'));
+
+// Search YouTube using yt-dlp (more reliable than scraping libraries)
+app.get('/search', (req, res) => {
     const query = (req.query.q || '').trim();
     if (!query) {
         return res.status(400).send('ERR|Missing query');
     }
 
-    try {
-        const results = await YouTube.search(query, { limit: 10, type: 'video' });
-        if (!results || results.length === 0) {
-            return res.send('NONE');
+    const ytdlp = spawn('yt-dlp', [
+        '--flat-playlist',
+        '--dump-json',
+        '--no-warnings',
+        `ytsearch10:${query}`
+    ]);
+
+    let out = '';
+    let errOut = '';
+
+    ytdlp.stdout.on('data', (chunk) => { out += chunk.toString(); });
+    ytdlp.stderr.on('data', (chunk) => { errOut += chunk.toString(); });
+
+    ytdlp.on('close', (code) => {
+        if (code !== 0 && !out.trim()) {
+            console.error('yt-dlp search error:', errOut);
+            return res.status(500).send('ERR|Search failed');
         }
 
-        const lines = results.map((v) => {
-            // Strip characters that break SA-MP dialogs or our '|' delimiter
-            const cleanTitle = (v.title || 'Unknown')
-                .replace(/[|\r\n~]/g, ' ')
-                .slice(0, 64);
-            const dur = v.durationFormatted || '0:00';
-            return `${cleanTitle} (${dur})|${v.id}`;
-        });
+        const lines = out
+            .trim()
+            .split('\n')
+            .map((line) => {
+                try {
+                    const v = JSON.parse(line);
+                    const cleanTitle = (v.title || 'Unknown')
+                        .replace(/[|\r\n~]/g, ' ')
+                        .slice(0, 64);
+                    const dur = v.duration_string || '0:00';
+                    return `${cleanTitle} (${dur})|${v.id}`;
+                } catch {
+                    return null;
+                }
+            })
+            .filter(Boolean);
 
+        if (lines.length === 0) {
+            return res.send('NONE');
+        }
         res.type('text/plain').send(lines.join('\n'));
-    } catch (err) {
-        console.error('Search error:', err.message);
-        res.status(500).send('ERR|Search failed');
-    }
+    });
 });
 
 // Stream audio as MP3 using yt-dlp + ffmpeg so SA-MP BASS engine plays any song reliably.
