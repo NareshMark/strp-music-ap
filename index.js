@@ -186,6 +186,7 @@ async function handleStream(rawId, req, res) {
                 req.on('close', () => nodeStream.destroy());
                 return;
             }
+            return res.redirect(302, data.link);
         }
         return res.status(502).send(`RapidAPI error: ${data?.msg || data?.status || 'failed'}`);
     }
