@@ -1,21 +1,51 @@
 const express = require('express');
+const fs = require('fs');
 const { spawn } = require('child_process');
 const { Readable } = require('stream');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-
-// id -> clean title (for fallback if needed)
-const ytTitleCache = new Map();
+const COOKIES_PATH = '/tmp/cookies.txt';
 
 const VR_HEADERS = {
     'Content-Type': 'application/json',
     'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)'
 };
 
-app.get('/', (req, res) => res.send('STRP Music API (YouTube) is running!'));
+// Write YOUTUBE_COOKIE env var (either Netscape cookies.txt OR "k=v; k2=v2" header) to /tmp/cookies.txt
+function prepareCookiesFile() {
+    const raw = (process.env.YOUTUBE_COOKIE || '').trim();
+    if (!raw) return false;
 
-// 1. Fast YouTube Search via Innertube WEB API (~300ms)
+    if (raw.includes('.youtube.com') && raw.includes('\t')) {
+        fs.writeFileSync(COOKIES_PATH, raw + '\n', 'utf8');
+        return true;
+    }
+
+    const lines = ['# Netscape HTTP Cookie File'];
+    const pairs = raw.split(';');
+    for (const pair of pairs) {
+        const idx = pair.indexOf('=');
+        if (idx <= 0) continue;
+        const name = pair.slice(0, idx).trim();
+        const val = pair.slice(idx + 1).trim();
+        if (!name) continue;
+        lines.push(`.youtube.com\tTRUE\t/\tTRUE\t1893456000\t${name}\t${val}`);
+    }
+
+    if (lines.length <= 1) return false;
+    fs.writeFileSync(COOKIES_PATH, lines.join('\n') + '\n', 'utf8');
+    return true;
+}
+
+const hasCookies = prepareCookiesFile();
+console.log(`STRP Music API init | hasCookies=${hasCookies}`);
+
+app.get('/', (req, res) => {
+    res.send(`STRP Music API (YouTube) is running! Cookies loaded: ${hasCookies}`);
+});
+
+// Fast YouTube Search via Innertube WEB API (~200ms)
 async function searchYouTube(query) {
     const resp = await fetch('https://www.youtube.com/youtubei/v1/search', {
         method: 'POST',
@@ -54,78 +84,39 @@ async function searchYouTube(query) {
         const rawTitle = (v.title?.runs || []).map((r) => r.text).join('') || 'Unknown';
         const cleanTitle = rawTitle.replace(/[|\r\n~]/g, ' ').slice(0, 62);
         const dur = v.lengthText?.simpleText || 'LIVE';
-        ytTitleCache.set(v.videoId, rawTitle);
         return `${cleanTitle} (${dur})|${v.videoId}`;
     });
 }
 
-// 2. Fast YouTube Audio URL via Innertube ANDROID_VR (plus optional YOUTUBE_COOKIE)
-async function getYouTubeAudioUrl(videoId) {
-    const clients = [
-        {
-            name: 'ANDROID_VR',
+async function tryFastVR(videoId) {
+    try {
+        const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+            method: 'POST',
             headers: VR_HEADERS,
-            client: {
-                clientName: 'ANDROID_VR',
-                clientVersion: '1.60.19',
-                androidSdkVersion: 32,
-                hl: 'en',
-                gl: 'IN'
-            }
-        },
-        {
-            name: 'IOS',
-            headers: {
-                'Content-Type': 'application/json',
-                'User-Agent': 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)'
-            },
-            client: {
-                clientName: 'IOS',
-                clientVersion: '19.29.1',
-                deviceMake: 'Apple',
-                deviceModel: 'iPhone16,2',
-                hl: 'en',
-                gl: 'IN'
-            }
-        }
-    ];
-
-    const errors = [];
-    for (const c of clients) {
-        try {
-            const headers = { ...c.headers };
-            if (process.env.YOUTUBE_COOKIE) {
-                headers['Cookie'] = process.env.YOUTUBE_COOKIE;
-            }
-            const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({
-                    context: { client: c.client },
-                    videoId,
-                    contentCheckOk: true,
-                    racyOk: true
-                })
-            });
-            const data = await resp.json();
-            const status = data?.playabilityStatus?.status;
-            const reason = data?.playabilityStatus?.reason || '';
-            if (status !== 'OK') {
-                errors.push(`${c.name}: ${status} (${reason})`);
-                continue;
-            }
-            const formats = data?.streamingData?.adaptiveFormats || [];
-            const audio = formats.find((f) => f.mimeType?.startsWith('audio/mp4') && f.url)
-                || formats.find((f) => f.mimeType?.startsWith('audio/') && f.url);
-            if (audio && audio.url) {
-                return { url: audio.url, client: c.name, errors };
-            }
-            errors.push(`${c.name}: no direct audio url`);
-        } catch (e) {
-            errors.push(`${c.name}: ${e.message}`);
-        }
+            body: JSON.stringify({
+                context: {
+                    client: {
+                        clientName: 'ANDROID_VR',
+                        clientVersion: '1.60.19',
+                        androidSdkVersion: 32,
+                        hl: 'en',
+                        gl: 'IN'
+                    }
+                },
+                videoId,
+                contentCheckOk: true,
+                racyOk: true
+            })
+        });
+        const data = await resp.json();
+        if (data?.playabilityStatus?.status !== 'OK') return null;
+        const formats = data?.streamingData?.adaptiveFormats || [];
+        const audio = formats.find((f) => f.mimeType?.startsWith('audio/mp4') && f.url)
+            || formats.find((f) => f.mimeType?.startsWith('audio/') && f.url);
+        return audio ? audio.url : null;
+    } catch {
+        return null;
     }
-    return { url: null, errors };
 }
 
 app.get('/search', async (req, res) => {
@@ -145,19 +136,20 @@ app.get('/search', async (req, res) => {
 app.get('/test', async (req, res) => {
     const id = (req.query.id || 'DQgIut9r0JE').trim();
     const start = Date.now();
-    try {
-        const r = await getYouTubeAudioUrl(id);
-        let upstreamStatus = 'not_tested';
-        if (r.url) {
-            const up = await fetch(r.url, { headers: { Range: 'bytes=0-1023' } });
-            upstreamStatus = `${up.status} (${up.headers.get('content-type')})`;
-        }
+    const cookieLoaded = prepareCookiesFile();
+    const args = ['--no-warnings', '--no-playlist', '-g', '-f', 'bestaudio'];
+    if (cookieLoaded) args.push('--cookies', COOKIES_PATH);
+    args.push(`https://www.youtube.com/watch?v=${id}`);
+
+    const ytdlp = spawn('yt-dlp', args);
+    let out = '', err = '';
+    ytdlp.stdout.on('data', (d) => { out += d.toString(); });
+    ytdlp.stderr.on('data', (d) => { err += d.toString(); });
+    ytdlp.on('close', (code) => {
         res.type('text/plain').send(
-            `elapsedMs=${Date.now() - start}\nclient=${r.client || 'none'}\nupstream=${upstreamStatus}\nerrors=${JSON.stringify(r.errors)}\nhasUrl=${!!r.url}`
+            `elapsedMs=${Date.now() - start}\ncookieLoaded=${cookieLoaded}\ncode=${code}\nout=${out.slice(0, 120)}\nerr=${err}`
         );
-    } catch (err) {
-        res.type('text/plain').send(`ERR: ${err.message}`);
-    }
+    });
 });
 
 async function handleStream(rawId, req, res) {
@@ -166,14 +158,35 @@ async function handleStream(rawId, req, res) {
         return res.status(400).send('Invalid YouTube ID');
     }
 
-    const r = await getYouTubeAudioUrl(id);
-    if (!r.url) {
-        return res.status(502).send(`YouTube blocked: ${r.errors.join('; ')}`);
+    // 1. Try fast ANDROID_VR first (~200ms)
+    const vrUrl = await tryFastVR(id);
+    if (vrUrl) {
+        const upstream = await fetch(vrUrl);
+        if (upstream.ok && upstream.body) {
+            res.status(200);
+            res.setHeader('Content-Type', 'audio/mpeg');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.setHeader('icy-name', 'STRP YouTube Music');
+            res.flushHeaders();
+
+            const ffmpeg = spawn('ffmpeg', [
+                '-fflags', '+nobuffer', '-flags', 'low_delay',
+                '-analyzeduration', '200000', '-probesize', '32768',
+                '-i', 'pipe:0', '-f', 'mp3', '-ab', '128k', '-vn', 'pipe:1'
+            ]);
+            const nodeStream = Readable.fromWeb(upstream.body);
+            nodeStream.pipe(ffmpeg.stdin);
+            ffmpeg.stdout.pipe(res);
+            ffmpeg.stderr.on('data', () => {});
+            req.on('close', () => { nodeStream.destroy(); ffmpeg.kill('SIGKILL'); });
+            return;
+        }
     }
 
-    const upstream = await fetch(r.url);
-    if (!upstream.ok || !upstream.body) {
-        return res.status(502).send(`Upstream HTTP ${upstream.status}`);
+    // 2. Fallback to yt-dlp with cookies (/tmp/cookies.txt)
+    const cookieLoaded = prepareCookiesFile();
+    if (!cookieLoaded) {
+        return res.status(502).send('YouTube blocked datacenter IP and YOUTUBE_COOKIE is not set.');
     }
 
     res.status(200);
@@ -182,25 +195,28 @@ async function handleStream(rawId, req, res) {
     res.setHeader('icy-name', 'STRP YouTube Music');
     res.flushHeaders();
 
-    const ffmpeg = spawn('ffmpeg', [
-        '-fflags', '+nobuffer',
-        '-flags', 'low_delay',
-        '-analyzeduration', '200000',
-        '-probesize', '32768',
-        '-i', 'pipe:0',
-        '-f', 'mp3',
-        '-ab', '128k',
-        '-vn',
-        'pipe:1'
+    const ytdlp = spawn('yt-dlp', [
+        '--cookies', COOKIES_PATH,
+        '--no-warnings',
+        '--no-playlist',
+        '-f', 'bestaudio',
+        '-o', '-',
+        `https://www.youtube.com/watch?v=${id}`
     ]);
 
-    const nodeStream = Readable.fromWeb(upstream.body);
-    nodeStream.pipe(ffmpeg.stdin);
+    const ffmpeg = spawn('ffmpeg', [
+        '-fflags', '+nobuffer', '-flags', 'low_delay',
+        '-analyzeduration', '200000', '-probesize', '32768',
+        '-i', 'pipe:0', '-f', 'mp3', '-ab', '128k', '-vn', 'pipe:1'
+    ]);
+
+    ytdlp.stdout.pipe(ffmpeg.stdin);
     ffmpeg.stdout.pipe(res);
+    ytdlp.stderr.on('data', (d) => console.error('yt-dlp:', d.toString()));
     ffmpeg.stderr.on('data', () => {});
 
     req.on('close', () => {
-        nodeStream.destroy();
+        ytdlp.kill('SIGKILL');
         ffmpeg.kill('SIGKILL');
     });
 }
