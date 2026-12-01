@@ -1,5 +1,6 @@
 const express = require('express');
 const { spawn } = require('child_process');
+const { Readable } = require('stream');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -133,9 +134,12 @@ async function getJioSaavnStreamUrl(id) {
 }
 
 app.get('/test', async (req, res) => {
+    const id = (req.query.id || 'qbQ0IFxj').trim();
     try {
-        const sc = await searchSoundCloud('anirudh');
-        res.type('text/plain').send(`SC count=${sc.length}\n${sc.slice(0, 3).join('\n')}`);
+        const audioUrl = await getJioSaavnStreamUrl(id);
+        if (!audioUrl) return res.type('text/plain').send('No audioUrl');
+        const r = await fetch(audioUrl, { headers: BROWSER_HEADERS });
+        res.type('text/plain').send(`audioUrl=${audioUrl}\nstatus=${r.status}\ncontent-type=${r.headers.get('content-type')}\nlen=${r.headers.get('content-length')}`);
     } catch (err) {
         res.type('text/plain').send(`ERR: ${err.message}`);
     }
@@ -163,8 +167,8 @@ app.get('/stream', async (req, res) => {
 
             ytdlp.stdout.pipe(ffmpeg.stdin);
             ffmpeg.stdout.pipe(res);
-            ytdlp.stderr.on('data', () => {});
-            ffmpeg.stderr.on('data', () => {});
+            ytdlp.stderr.on('data', (d) => console.error('yt-dlp:', d.toString()));
+            ffmpeg.stderr.on('data', (d) => console.error('ffmpeg:', d.toString()));
 
             req.on('close', () => {
                 ytdlp.kill('SIGKILL');
@@ -178,12 +182,18 @@ app.get('/stream', async (req, res) => {
             return res.status(404).send('Song not found');
         }
 
+        const audioResp = await fetch(audioUrl, { headers: BROWSER_HEADERS });
+        if (!audioResp.ok || !audioResp.body) {
+            return res.status(502).send('Upstream audio fetch failed');
+        }
+
         res.setHeader('Content-Type', 'audio/mpeg');
         res.setHeader('Transfer-Encoding', 'chunked');
 
-        const ffmpeg = spawn('ffmpeg', ['-i', audioUrl, '-f', 'mp3', '-ab', '128k', '-vn', 'pipe:1']);
+        const ffmpeg = spawn('ffmpeg', ['-i', 'pipe:0', '-f', 'mp3', '-ab', '128k', '-vn', 'pipe:1']);
+        Readable.fromWeb(audioResp.body).pipe(ffmpeg.stdin);
         ffmpeg.stdout.pipe(res);
-        ffmpeg.stderr.on('data', () => {});
+        ffmpeg.stderr.on('data', (d) => console.error('ffmpeg:', d.toString()));
 
         req.on('close', () => {
             ffmpeg.kill('SIGKILL');
