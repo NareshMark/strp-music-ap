@@ -5,76 +5,77 @@ const { Readable } = require('stream');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// In-memory map for SoundCloud track URLs: id -> webpage_url
-const scUrlCache = new Map();
+let cachedClientId = null;
+let clientIdFetchedAt = 0;
 
-function formatDuration(sec) {
-    const s = Math.floor(Number(sec) || 0);
+// id -> { progUrl, hlsUrl }
+const scTrackCache = new Map();
+
+function formatDuration(ms) {
+    const s = Math.floor((Number(ms) || 0) / 1000);
     const m = Math.floor(s / 60);
     const r = s % 60;
     return `${m}:${r < 10 ? '0' : ''}${r}`;
 }
 
-app.get('/', (req, res) => res.send('STRP Music API (SoundCloud) is running!'));
+async function getClientId(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedClientId && now - clientIdFetchedAt < 6 * 3600 * 1000) {
+        return cachedClientId;
+    }
 
-function searchSoundCloud(query) {
-    return new Promise((resolve, reject) => {
-        const ytdlp = spawn('yt-dlp', [
-            '--flat-playlist',
-            '--dump-json',
-            '--no-warnings',
-            `scsearch10:${query}`
-        ]);
-        let out = '';
-        let err = '';
-        ytdlp.stdout.on('data', (d) => { out += d.toString(); });
-        ytdlp.stderr.on('data', (d) => { err += d.toString(); });
-        ytdlp.on('close', (code) => {
-            if (code !== 0 && !out.trim()) {
-                return reject(new Error(err || 'SoundCloud search failed'));
-            }
-            const lines = out
-                .trim()
-                .split('\n')
-                .map((line) => {
-                    try {
-                        const v = JSON.parse(line);
-                        const id = `sc_${v.id}`;
-                        if (v.url || v.webpage_url) {
-                            scUrlCache.set(id, v.webpage_url || v.url);
-                        }
-                        const title = (v.title || 'Unknown')
-                            .replace(/[|\r\n~]/g, ' ')
-                            .slice(0, 64);
-                        const dur = v.duration_string || formatDuration(v.duration);
-                        return `${title} (${dur})|${id}`;
-                    } catch {
-                        return null;
-                    }
-                })
-                .filter(Boolean);
-            resolve(lines);
-        });
+    const htmlResp = await fetch('https://soundcloud.com', {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
     });
+    const html = await htmlResp.text();
+    const matches = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)].map((m) => m[0]);
+
+    for (let i = matches.length - 1; i >= Math.max(0, matches.length - 6); i--) {
+        const jsResp = await fetch(matches[i]);
+        const js = await jsResp.text();
+        const cidMatch = js.match(/client_id:"([a-zA-Z0-9]{20,40})"/);
+        if (cidMatch) {
+            cachedClientId = cidMatch[1];
+            clientIdFetchedAt = now;
+            return cachedClientId;
+        }
+    }
+    throw new Error('Could not extract SoundCloud client_id');
 }
 
-function getDirectMp3Url(trackUrl) {
-    return new Promise((resolve) => {
-        const ytdlp = spawn('yt-dlp', [
-            '--no-warnings',
-            '-f', 'http_mp3_1_0/http_mp3_128/best[ext=mp3]',
-            '-g',
-            trackUrl
-        ]);
-        let out = '';
-        ytdlp.stdout.on('data', (d) => { out += d.toString(); });
-        ytdlp.on('close', (code) => {
-            const url = out.trim().split('\n')[0];
-            resolve(code === 0 && url && url.startsWith('http') ? url : null);
-        });
-    });
+async function scFetchJson(url) {
+    let cid = await getClientId(false);
+    const sep = url.includes('?') ? '&' : '?';
+    let resp = await fetch(`${url}${sep}client_id=${cid}`);
+    if (resp.status === 401 || resp.status === 403) {
+        cid = await getClientId(true);
+        resp = await fetch(`${url}${sep}client_id=${cid}`);
+    }
+    if (!resp.ok) {
+        throw new Error(`SoundCloud API HTTP ${resp.status}`);
+    }
+    return resp.json();
 }
 
+function saveTrackTranscodings(track) {
+    const id = String(track.id);
+    const trans = (track.media && track.media.transcodings) || [];
+    const prog = trans.find((t) => t.format && t.format.protocol === 'progressive' && !t.snipped)
+        || trans.find((t) => t.format && t.format.protocol === 'progressive');
+    const hls = trans.find((t) => t.format && t.format.protocol === 'hls' && !t.snipped)
+        || trans.find((t) => t.format && t.format.protocol === 'hls');
+
+    const entry = {
+        progUrl: prog ? prog.url : null,
+        hlsUrl: hls ? hls.url : null
+    };
+    scTrackCache.set(id, entry);
+    return entry;
+}
+
+app.get('/', (req, res) => res.send('STRP Music API (Fast SoundCloud) is running!'));
+
+// Fast search via SoundCloud API v2 (~300-500ms, no Python subprocess)
 app.get('/search', async (req, res) => {
     const query = (req.query.q || '').trim();
     if (!query) {
@@ -82,10 +83,29 @@ app.get('/search', async (req, res) => {
     }
 
     try {
-        const lines = await searchSoundCloud(query);
-        if (lines.length === 0) {
+        const data = await scFetchJson(
+            `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&limit=25`
+        );
+        const all = (data.collection || []).filter(
+            (t) => t.media && Array.isArray(t.media.transcodings) && t.media.transcodings.length > 0
+        );
+
+        // Prefer full tracks (policy !== 'SNIP') over 30s previews
+        const fullTracks = all.filter((t) => t.policy !== 'SNIP' && t.duration > 35000);
+        const picked = (fullTracks.length >= 3 ? fullTracks : all).slice(0, 10);
+
+        if (picked.length === 0) {
             return res.send('NONE');
         }
+
+        const lines = picked.map((t) => {
+            saveTrackTranscodings(t);
+            const title = (t.title || 'Unknown')
+                .replace(/[|\r\n~]/g, ' ')
+                .slice(0, 64);
+            return `${title} (${formatDuration(t.duration)})|${t.id}`;
+        });
+
         res.type('text/plain').send(lines.join('\n'));
     } catch (err) {
         console.error('Search error:', err.message);
@@ -94,79 +114,114 @@ app.get('/search', async (req, res) => {
 });
 
 app.get('/test', async (req, res) => {
+    const start = Date.now();
     try {
-        const lines = await searchSoundCloud('anirudh');
-        const firstId = lines[0].split('|')[1];
-        const trackUrl = scUrlCache.get(firstId);
-        const directMp3 = await getDirectMp3Url(trackUrl);
-        res.type('text/plain').send(`trackUrl=${trackUrl}\ndirectMp3=${directMp3}`);
+        const data = await scFetchJson(
+            `https://api-v2.soundcloud.com/search/tracks?q=kanave+kanave+anirudh&limit=5`
+        );
+        const t = (data.collection || [])[0];
+        if (!t) return res.send('No tracks');
+        const entry = saveTrackTranscodings(t);
+        const target = entry.progUrl || entry.hlsUrl;
+        const resolved = target ? await scFetchJson(target) : null;
+        res.type('text/plain').send(
+            `elapsedMs=${Date.now() - start}\nid=${t.id}\ntitle=${t.title}\nhasProg=${!!entry.progUrl}\nhasHls=${!!entry.hlsUrl}\nstreamUrl=${resolved ? resolved.url : 'none'}`
+        );
     } catch (err) {
-        res.type('text/plain').send(`ERR: ${err.message}`);
+        res.type('text/plain').send(`ERR (${Date.now() - start}ms): ${err.message}`);
     }
 });
 
-async function handleStream(id, req, res) {
-    const trackUrl = scUrlCache.get(id);
-    if (!trackUrl) {
-        return res.status(404).send('Track expired, please search again');
+async function handleStream(rawId, req, res) {
+    const id = String(rawId || '').replace(/^sc_/, '').replace(/\.mp3$/i, '').trim();
+    if (!/^\d{4,15}$/.test(id)) {
+        return res.status(400).send('Invalid track ID');
     }
 
-    // Try progressive MP3 first (instant start + Content-Length, works on PC SA-MP BASS)
-    const directMp3 = await getDirectMp3Url(trackUrl);
-    if (directMp3) {
-        const upstream = await fetch(directMp3, {
-            headers: req.headers.range ? { Range: req.headers.range } : {}
-        });
-        if (upstream.ok && upstream.body) {
-            res.status(upstream.status);
-            res.setHeader('Content-Type', 'audio/mpeg');
-            const len = upstream.headers.get('content-length');
-            if (len) res.setHeader('Content-Length', len);
-            const cr = upstream.headers.get('content-range');
-            if (cr) res.setHeader('Content-Range', cr);
-            res.setHeader('Accept-Ranges', 'bytes');
+    let entry = scTrackCache.get(id);
+    if (!entry) {
+        const track = await scFetchJson(`https://api-v2.soundcloud.com/tracks/${id}`);
+        entry = saveTrackTranscodings(track);
+    }
 
-            const nodeStream = Readable.fromWeb(upstream.body);
-            nodeStream.pipe(res);
-            req.on('close', () => nodeStream.destroy());
-            return;
+    // 1. Progressive MP3 (fastest, includes Content-Length & Range support)
+    if (entry.progUrl) {
+        const resolved = await scFetchJson(entry.progUrl);
+        if (resolved && resolved.url) {
+            const upstream = await fetch(resolved.url, {
+                headers: req.headers.range ? { Range: req.headers.range } : {}
+            });
+            if (upstream.ok && upstream.body) {
+                res.status(upstream.status);
+                res.setHeader('Content-Type', 'audio/mpeg');
+                res.setHeader('Content-Disposition', 'inline; filename="music.mp3"');
+                const len = upstream.headers.get('content-length');
+                if (len) res.setHeader('Content-Length', len);
+                const cr = upstream.headers.get('content-range');
+                if (cr) res.setHeader('Content-Range', cr);
+                res.setHeader('Accept-Ranges', 'bytes');
+
+                const nodeStream = Readable.fromWeb(upstream.body);
+                nodeStream.pipe(res);
+                req.on('close', () => nodeStream.destroy());
+                return;
+            }
         }
     }
 
-    // Fallback: transcode HLS/m3u8 to MP3 with Shoutcast-compatible headers
-    res.setHeader('Content-Type', 'audio/mpeg');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('icy-name', 'STRP Music');
+    // 2. HLS (.m3u8) -> immediate headers + low-latency ffmpeg MP3 transcoding (no yt-dlp!)
+    if (entry.hlsUrl) {
+        const resolved = await scFetchJson(entry.hlsUrl);
+        if (!resolved || !resolved.url) {
+            return res.status(502).send('Stream URL unavailable');
+        }
 
-    const ytdlp = spawn('yt-dlp', ['-f', 'bestaudio', '-o', '-', trackUrl]);
-    const ffmpeg = spawn('ffmpeg', ['-i', 'pipe:0', '-f', 'mp3', '-ab', '128k', '-vn', 'pipe:1']);
+        res.status(200);
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('icy-name', 'STRP Music');
+        res.flushHeaders();
 
-    ytdlp.stdout.pipe(ffmpeg.stdin);
-    ffmpeg.stdout.pipe(res);
-    ytdlp.stderr.on('data', () => {});
-    ffmpeg.stderr.on('data', () => {});
+        const ffmpeg = spawn('ffmpeg', [
+            '-fflags', '+nobuffer',
+            '-flags', 'low_delay',
+            '-analyzeduration', '200000',
+            '-probesize', '32768',
+            '-i', resolved.url,
+            '-f', 'mp3',
+            '-ab', '128k',
+            '-vn',
+            'pipe:1'
+        ]);
 
-    req.on('close', () => {
-        ytdlp.kill('SIGKILL');
-        ffmpeg.kill('SIGKILL');
-    });
+        ffmpeg.stdout.pipe(res);
+        ffmpeg.stderr.on('data', () => {});
+
+        req.on('close', () => {
+            ffmpeg.kill('SIGKILL');
+        });
+        return;
+    }
+
+    res.status(404).send('No playable audio found');
 }
 
 app.get('/stream', (req, res) => {
-    const id = (req.query.id || '').trim();
-    handleStream(id, req, res).catch((err) => {
+    handleStream(req.query.id, req, res).catch((err) => {
         console.error('Stream error:', err.message);
         if (!res.headersSent) res.status(500).send('Stream error');
     });
 });
 
-app.get('/play/:id.mp3', (req, res) => {
-    const id = (req.params.id || '').trim();
-    handleStream(id, req, res).catch((err) => {
+app.get('/play/:id', (req, res) => {
+    handleStream(req.params.id, req, res).catch((err) => {
         console.error('Play error:', err.message);
         if (!res.headersSent) res.status(500).send('Stream error');
     });
 });
+
+// Warm up SoundCloud client_id on startup
+getClientId().catch((e) => console.error('Initial client_id error:', e.message));
 
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`STRP Music API running on port ${PORT}`);
