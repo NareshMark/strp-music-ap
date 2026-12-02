@@ -290,6 +290,9 @@ async function handleStream(rawId, req, res) {
         res.flushHeaders();
 
         const ffmpeg = spawn('ffmpeg', [
+            '-reconnect', '1',
+            '-reconnect_streamed', '1',
+            '-reconnect_delay_max', '5',
             '-fflags', '+nobuffer',
             '-flags', 'low_delay',
             '-analyzeduration', '200000',
