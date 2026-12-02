@@ -24,8 +24,52 @@ app.get('/', (req, res) => {
     res.send('STRP Music API (Free & Unlimited) is running!');
 });
 
-// 1. Free Unlimited YouTube Search (No API key, No quota)
+function parseIsoDuration(iso) {
+    if (!iso || iso === 'P0D') return 'LIVE';
+    const match = iso.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+    if (!match) return 'LIVE';
+    const h = parseInt(match[1] || '0', 10);
+    const m = parseInt(match[2] || '0', 10);
+    const s = parseInt(match[3] || '0', 10);
+    const pad = (n) => (n < 10 ? `0${n}` : `${n}`);
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+// 1. Official YouTube Data API v3 Search (falls back to Innertube if YOUTUBE_API_KEY is unset)
 async function searchYouTube(query) {
+    const apiKey = (process.env.YOUTUBE_API_KEY || '').trim();
+    if (apiKey) {
+        const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=10&q=${encodeURIComponent(query)}&key=${encodeURIComponent(apiKey)}`;
+        const resp = await fetch(searchUrl);
+        const data = await resp.json();
+        if (!resp.ok) {
+            throw new Error(`YouTube Data API error: ${data?.error?.message || `HTTP ${resp.status}`}`);
+        }
+        const items = (data.items || []).filter((item) => item.id && item.id.videoId);
+        if (items.length === 0) return [];
+
+        const ids = items.map((item) => item.id.videoId).join(',');
+        const durMap = new Map();
+        try {
+            const vResp = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=contentDetails&id=${encodeURIComponent(ids)}&key=${encodeURIComponent(apiKey)}`);
+            if (vResp.ok) {
+                const vData = await vResp.json();
+                for (const v of vData.items || []) {
+                    durMap.set(v.id, parseIsoDuration(v.contentDetails?.duration));
+                }
+            }
+        } catch {}
+
+        return items.map((item) => {
+            const videoId = item.id.videoId;
+            const rawTitle = item.snippet?.title || 'Unknown';
+            const cleanTitle = rawTitle.replace(/[|\r\n~]/g, ' ').slice(0, 62);
+            const dur = durMap.get(videoId) || 'LIVE';
+            ytTitleCache.set(videoId, rawTitle);
+            return `${cleanTitle} (${dur})|${videoId}`;
+        });
+    }
+
     const resp = await fetch('https://www.youtube.com/youtubei/v1/search', {
         method: 'POST',
         headers: {
@@ -116,19 +160,31 @@ function getTranscodings(track) {
 async function findSoundCloudMatch(title) {
     const cleanQuery = title
         .replace(/\(.*?\)|\[.*?\]/g, ' ')
-        .replace(/official|video|song|lyric|lyrics|full|hd|4k|audio/gi, ' ')
+        .replace(/official|video|song|lyric|lyrics|full|hd|4k|audio|tamil|movie|status|whatsapp/gi, ' ')
+        .replace(/[^\w\s]/g, ' ')
         .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 60);
+        .trim();
 
-    const data = await scFetchJson(
-        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanQuery || title)}&limit=10`
-    );
-    const tracks = (data.collection || []).filter(
-        (t) => t.media && Array.isArray(t.media.transcodings) && t.media.transcodings.length > 0
-    );
-    const full = tracks.find((t) => t.policy !== 'SNIP' && t.duration > 35000) || tracks[0];
-    return full ? getTranscodings(full) : null;
+    const words = cleanQuery.split(' ').filter(Boolean);
+    const queries = [
+        words.slice(0, 6).join(' '),
+        words.slice(0, 3).join(' '),
+        words.slice(0, 2).join(' ')
+    ].filter((q, idx, arr) => q.length >= 2 && arr.indexOf(q) === idx);
+
+    for (const q of queries) {
+        const data = await scFetchJson(
+            `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=10`
+        );
+        const tracks = (data.collection || []).filter(
+            (t) => t.media && Array.isArray(t.media.transcodings) && t.media.transcodings.length > 0
+        );
+        if (tracks.length > 0) {
+            const full = tracks.find((t) => t.policy !== 'SNIP' && t.duration > 35000) || tracks[0];
+            return getTranscodings(full);
+        }
+    }
+    return null;
 }
 
 function extractYouTubeId(input) {
@@ -169,6 +225,22 @@ async function handleStream(rawId, req, res) {
     const id = String(rawId || '').replace(/\.mp3$/i, '').trim();
     if (!/^[a-zA-Z0-9_-]{4,20}$/.test(id)) {
         return res.status(400).send('Invalid song ID');
+    }
+
+    // 1. RapidAPI YouTube MP3 (100% YouTube songs when RAPIDAPI_KEY is set)
+    const rapidKey = (process.env.RAPIDAPI_KEY || '').trim();
+    if (rapidKey) {
+        const apiResp = await fetch(`https://youtube-mp36.p.rapidapi.com/dl?id=${encodeURIComponent(id)}`, {
+            headers: {
+                'x-rapidapi-key': rapidKey,
+                'x-rapidapi-host': 'youtube-mp36.p.rapidapi.com'
+            }
+        });
+        const data = await apiResp.json();
+        if (data && data.status === 'ok' && data.link) {
+            return res.redirect(302, data.link);
+        }
+        return res.status(502).send(`RapidAPI error: ${data?.msg || data?.status || 'failed'}`);
     }
 
     let entry = scTrackCache.get(id);
