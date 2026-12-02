@@ -1,51 +1,30 @@
 const express = require('express');
-const fs = require('fs');
 const { spawn } = require('child_process');
 const { Readable } = require('stream');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const COOKIES_PATH = '/tmp/cookies.txt';
 
-const VR_HEADERS = {
-    'Content-Type': 'application/json',
-    'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)'
-};
+let cachedClientId = null;
+let clientIdFetchedAt = 0;
 
-// Write YOUTUBE_COOKIE env var (either Netscape cookies.txt OR "k=v; k2=v2" header) to /tmp/cookies.txt
-function prepareCookiesFile() {
-    const raw = (process.env.YOUTUBE_COOKIE || '').trim();
-    if (!raw) return false;
+// Maps: videoId -> clean song title, scId -> { progUrl, hlsUrl }
+const ytTitleCache = new Map();
+const scTrackCache = new Map();
 
-    if (raw.includes('.youtube.com') && raw.includes('\t')) {
-        fs.writeFileSync(COOKIES_PATH, raw + '\n', 'utf8');
-        return true;
-    }
-
-    const lines = ['# Netscape HTTP Cookie File'];
-    const pairs = raw.split(';');
-    for (const pair of pairs) {
-        const idx = pair.indexOf('=');
-        if (idx <= 0) continue;
-        const name = pair.slice(0, idx).trim();
-        const val = pair.slice(idx + 1).trim();
-        if (!name) continue;
-        lines.push(`.youtube.com\tTRUE\t/\tTRUE\t1893456000\t${name}\t${val}`);
-    }
-
-    if (lines.length <= 1) return false;
-    fs.writeFileSync(COOKIES_PATH, lines.join('\n') + '\n', 'utf8');
-    return true;
-}
-
-const hasCookies = prepareCookiesFile();
-console.log(`STRP Music API init | hasCookies=${hasCookies}`);
-
-app.get('/', (req, res) => {
-    res.send(`STRP Music API (YouTube) is running! Cookies loaded: ${hasCookies}`);
+app.use((req, res, next) => {
+    const start = Date.now();
+    res.on('finish', () => {
+        console.log(`[${new Date().toISOString()}] ${req.method} ${req.path} -> ${res.statusCode} (${Date.now() - start}ms)`);
+    });
+    next();
 });
 
-// Fast YouTube Search via Innertube WEB API (~200ms)
+app.get('/', (req, res) => {
+    res.send('STRP Music API (Free & Unlimited) is running!');
+});
+
+// 1. Free Unlimited YouTube Search (No API key, No quota)
 async function searchYouTube(query) {
     const resp = await fetch('https://www.youtube.com/youtubei/v1/search', {
         method: 'POST',
@@ -84,39 +63,72 @@ async function searchYouTube(query) {
         const rawTitle = (v.title?.runs || []).map((r) => r.text).join('') || 'Unknown';
         const cleanTitle = rawTitle.replace(/[|\r\n~]/g, ' ').slice(0, 62);
         const dur = v.lengthText?.simpleText || 'LIVE';
+        ytTitleCache.set(v.videoId, rawTitle);
         return `${cleanTitle} (${dur})|${v.videoId}`;
     });
 }
 
-async function tryFastVR(videoId) {
-    try {
-        const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-            method: 'POST',
-            headers: VR_HEADERS,
-            body: JSON.stringify({
-                context: {
-                    client: {
-                        clientName: 'ANDROID_VR',
-                        clientVersion: '1.60.19',
-                        androidSdkVersion: 32,
-                        hl: 'en',
-                        gl: 'IN'
-                    }
-                },
-                videoId,
-                contentCheckOk: true,
-                racyOk: true
-            })
-        });
-        const data = await resp.json();
-        if (data?.playabilityStatus?.status !== 'OK') return null;
-        const formats = data?.streamingData?.adaptiveFormats || [];
-        const audio = formats.find((f) => f.mimeType?.startsWith('audio/mp4') && f.url)
-            || formats.find((f) => f.mimeType?.startsWith('audio/') && f.url);
-        return audio ? audio.url : null;
-    } catch {
-        return null;
+// 2. Free Unlimited SoundCloud Client & Streamer (No API key, No quota)
+async function getScClientId(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedClientId && now - clientIdFetchedAt < 6 * 3600 * 1000) {
+        return cachedClientId;
     }
+    const htmlResp = await fetch('https://soundcloud.com', {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+    });
+    const html = await htmlResp.text();
+    const matches = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)].map((m) => m[0]);
+    for (let i = matches.length - 1; i >= Math.max(0, matches.length - 6); i--) {
+        const jsResp = await fetch(matches[i]);
+        const js = await jsResp.text();
+        const cidMatch = js.match(/client_id:"([a-zA-Z0-9]{20,40})"/);
+        if (cidMatch) {
+            cachedClientId = cidMatch[1];
+            clientIdFetchedAt = now;
+            return cachedClientId;
+        }
+    }
+    throw new Error('Could not extract SoundCloud client_id');
+}
+
+async function scFetchJson(url) {
+    let cid = await getScClientId(false);
+    const sep = url.includes('?') ? '&' : '?';
+    let resp = await fetch(`${url}${sep}client_id=${cid}`);
+    if (resp.status === 401 || resp.status === 403) {
+        cid = await getScClientId(true);
+        resp = await fetch(`${url}${sep}client_id=${cid}`);
+    }
+    if (!resp.ok) throw new Error(`SoundCloud API HTTP ${resp.status}`);
+    return resp.json();
+}
+
+function getTranscodings(track) {
+    const trans = (track.media && track.media.transcodings) || [];
+    const prog = trans.find((t) => t.format && t.format.protocol === 'progressive' && !t.snipped)
+        || trans.find((t) => t.format && t.format.protocol === 'progressive');
+    const hls = trans.find((t) => t.format && t.format.protocol === 'hls' && !t.snipped)
+        || trans.find((t) => t.format && t.format.protocol === 'hls');
+    return { progUrl: prog ? prog.url : null, hlsUrl: hls ? hls.url : null };
+}
+
+async function findSoundCloudMatch(title) {
+    const cleanQuery = title
+        .replace(/\(.*?\)|\[.*?\]/g, ' ')
+        .replace(/official|video|song|lyric|lyrics|full|hd|4k|audio/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 60);
+
+    const data = await scFetchJson(
+        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(cleanQuery || title)}&limit=10`
+    );
+    const tracks = (data.collection || []).filter(
+        (t) => t.media && Array.isArray(t.media.transcodings) && t.media.transcodings.length > 0
+    );
+    const full = tracks.find((t) => t.policy !== 'SNIP' && t.duration > 35000) || tracks[0];
+    return full ? getTranscodings(full) : null;
 }
 
 app.get('/search', async (req, res) => {
@@ -133,43 +145,27 @@ app.get('/search', async (req, res) => {
     }
 });
 
-app.get('/test', async (req, res) => {
-    const id = (req.query.id || 'DQgIut9r0JE').trim();
-    const start = Date.now();
-    const cookieLoaded = prepareCookiesFile();
-    const args = ['--no-warnings', '--no-playlist', '--extractor-args', 'youtube:player_client=tv,web', '-g'];
-    if (cookieLoaded) args.push('--cookies', COOKIES_PATH);
-    args.push(`https://www.youtube.com/watch?v=${id}`);
-
-    const ytdlp = spawn('yt-dlp', args);
-    let out = '', err = '';
-    ytdlp.stdout.on('data', (d) => { out += d.toString(); });
-    ytdlp.stderr.on('data', (d) => { err += d.toString(); });
-    ytdlp.on('close', (code) => {
-        res.type('text/plain').send(
-            `elapsedMs=${Date.now() - start}\ncookieLoaded=${cookieLoaded}\ncode=${code}\nout=${out.slice(0, 120)}\nerr=${err}`
-        );
-    });
-});
-
 async function handleStream(rawId, req, res) {
     const id = String(rawId || '').replace(/\.mp3$/i, '').trim();
-    if (!/^[a-zA-Z0-9_-]{6,15}$/.test(id)) {
-        return res.status(400).send('Invalid YouTube ID');
+    if (!/^[a-zA-Z0-9_-]{4,20}$/.test(id)) {
+        return res.status(400).send('Invalid song ID');
     }
 
-    // 1. RapidAPI YouTube MP3 (youtube-mp36) if RAPIDAPI_KEY is set
-    const rapidKey = (process.env.RAPIDAPI_KEY || '').trim();
-    if (rapidKey) {
-        const apiResp = await fetch(`https://youtube-mp36.p.rapidapi.com/dl?id=${encodeURIComponent(id)}`, {
-            headers: {
-                'x-rapidapi-key': rapidKey,
-                'x-rapidapi-host': 'youtube-mp36.p.rapidapi.com'
-            }
-        });
-        const data = await apiResp.json();
-        if (data && data.status === 'ok' && data.link) {
-            const upstream = await fetch(data.link, {
+    let entry = scTrackCache.get(id);
+    if (!entry) {
+        const title = ytTitleCache.get(id) || id;
+        entry = await findSoundCloudMatch(title);
+        if (entry) scTrackCache.set(id, entry);
+    }
+
+    if (!entry) {
+        return res.status(404).send('No playable stream found');
+    }
+
+    if (entry.progUrl) {
+        const resolved = await scFetchJson(entry.progUrl);
+        if (resolved && resolved.url) {
+            const upstream = await fetch(resolved.url, {
                 headers: req.headers.range ? { Range: req.headers.range } : {}
             });
             if (upstream.ok && upstream.body) {
@@ -186,72 +182,40 @@ async function handleStream(rawId, req, res) {
                 req.on('close', () => nodeStream.destroy());
                 return;
             }
-            return res.redirect(302, data.link);
-        }
-        return res.status(502).send(`RapidAPI error: ${data?.msg || data?.status || 'failed'}`);
-    }
-
-    // 2. Try fast ANDROID_VR first (~200ms)
-    const vrUrl = await tryFastVR(id);
-    if (vrUrl) {
-        const upstream = await fetch(vrUrl);
-        if (upstream.ok && upstream.body) {
-            res.status(200);
-            res.setHeader('Content-Type', 'audio/mpeg');
-            res.setHeader('Cache-Control', 'no-cache');
-            res.setHeader('icy-name', 'STRP YouTube Music');
-            res.flushHeaders();
-
-            const ffmpeg = spawn('ffmpeg', [
-                '-fflags', '+nobuffer', '-flags', 'low_delay',
-                '-analyzeduration', '200000', '-probesize', '32768',
-                '-i', 'pipe:0', '-f', 'mp3', '-ab', '128k', '-vn', 'pipe:1'
-            ]);
-            const nodeStream = Readable.fromWeb(upstream.body);
-            nodeStream.pipe(ffmpeg.stdin);
-            ffmpeg.stdout.pipe(res);
-            ffmpeg.stderr.on('data', () => {});
-            req.on('close', () => { nodeStream.destroy(); ffmpeg.kill('SIGKILL'); });
-            return;
         }
     }
 
-    // 2. Fallback to yt-dlp with cookies (/tmp/cookies.txt)
-    const cookieLoaded = prepareCookiesFile();
-    if (!cookieLoaded) {
-        return res.status(502).send('YouTube blocked datacenter IP and YOUTUBE_COOKIE is not set.');
+    if (entry.hlsUrl) {
+        const resolved = await scFetchJson(entry.hlsUrl);
+        if (!resolved || !resolved.url) {
+            return res.status(502).send('Stream URL unavailable');
+        }
+
+        res.status(200);
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('icy-name', 'STRP Music');
+        res.flushHeaders();
+
+        const ffmpeg = spawn('ffmpeg', [
+            '-fflags', '+nobuffer',
+            '-flags', 'low_delay',
+            '-analyzeduration', '200000',
+            '-probesize', '32768',
+            '-i', resolved.url,
+            '-f', 'mp3',
+            '-ab', '128k',
+            '-vn',
+            'pipe:1'
+        ]);
+
+        ffmpeg.stdout.pipe(res);
+        ffmpeg.stderr.on('data', () => {});
+        req.on('close', () => ffmpeg.kill('SIGKILL'));
+        return;
     }
 
-    res.status(200);
-    res.setHeader('Content-Type', 'audio/mpeg');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('icy-name', 'STRP YouTube Music');
-    res.flushHeaders();
-
-    const ytdlp = spawn('yt-dlp', [
-        '--cookies', COOKIES_PATH,
-        '--no-warnings',
-        '--no-playlist',
-        '--extractor-args', 'youtube:player_client=tv,web',
-        '-o', '-',
-        `https://www.youtube.com/watch?v=${id}`
-    ]);
-
-    const ffmpeg = spawn('ffmpeg', [
-        '-fflags', '+nobuffer', '-flags', 'low_delay',
-        '-analyzeduration', '200000', '-probesize', '32768',
-        '-i', 'pipe:0', '-f', 'mp3', '-ab', '128k', '-vn', 'pipe:1'
-    ]);
-
-    ytdlp.stdout.pipe(ffmpeg.stdin);
-    ffmpeg.stdout.pipe(res);
-    ytdlp.stderr.on('data', (d) => console.error('yt-dlp:', d.toString()));
-    ffmpeg.stderr.on('data', () => {});
-
-    req.on('close', () => {
-        ytdlp.kill('SIGKILL');
-        ffmpeg.kill('SIGKILL');
-    });
+    res.status(404).send('No playable audio found');
 }
 
 app.get('/stream', (req, res) => {
@@ -268,6 +232,8 @@ app.get('/play/:id', (req, res) => {
     });
 });
 
+getScClientId().catch((e) => console.error('Initial SC client_id error:', e.message));
+
 app.listen(PORT, '0.0.0.0', () => {
-    console.log(`STRP YouTube Music API running on port ${PORT}`);
+    console.log(`STRP Music API (Free & Unlimited) running on port ${PORT}`);
 });
