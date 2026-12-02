@@ -131,11 +131,31 @@ async function findSoundCloudMatch(title) {
     return full ? getTranscodings(full) : null;
 }
 
+function extractYouTubeId(input) {
+    const m = input.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+    return m ? m[1] : null;
+}
+
 app.get('/search', async (req, res) => {
     const query = (req.query.q || '').trim();
     if (!query) return res.status(400).send('ERR|Missing query');
 
     try {
+        const ytId = extractYouTubeId(query);
+        if (ytId) {
+            let title = ytId;
+            try {
+                const oe = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${ytId}&format=json`);
+                if (oe.ok) {
+                    const j = await oe.json();
+                    if (j.title) title = j.title;
+                }
+            } catch {}
+            ytTitleCache.set(ytId, title);
+            const cleanTitle = title.replace(/[|\r\n~]/g, ' ').slice(0, 62);
+            return res.type('text/plain').send(`${cleanTitle} (YT)|${ytId}`);
+        }
+
         const lines = await searchYouTube(query);
         if (lines.length === 0) return res.send('NONE');
         res.type('text/plain').send(lines.join('\n'));
