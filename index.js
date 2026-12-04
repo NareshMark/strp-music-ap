@@ -221,8 +221,39 @@ app.get('/search', async (req, res) => {
     }
 });
 
+function streamFfmpegSeek(res, inputUrl, seekSec) {
+    res.status(200);
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('icy-name', 'STRP Music');
+    res.flushHeaders();
+
+    const args = [];
+    if (seekSec > 0) args.push('-ss', String(seekSec));
+    args.push(
+        '-reconnect', '1',
+        '-reconnect_streamed', '1',
+        '-reconnect_delay_max', '5',
+        '-fflags', '+nobuffer',
+        '-flags', 'low_delay',
+        '-analyzeduration', '200000',
+        '-probesize', '32768',
+        '-i', inputUrl,
+        '-f', 'mp3',
+        '-ab', '128k',
+        '-vn',
+        'pipe:1'
+    );
+
+    const ffmpeg = spawn('ffmpeg', args);
+    ffmpeg.stdout.pipe(res);
+    ffmpeg.stderr.on('data', () => {});
+    return ffmpeg;
+}
+
 async function handleStream(rawId, req, res) {
     const id = String(rawId || '').replace(/\.mp3$/i, '').trim();
+    const seekSec = Math.max(0, parseInt(req.query.t || '0', 10) || 0);
     if (!/^[a-zA-Z0-9_-]{4,20}$/.test(id)) {
         return res.status(400).send('Invalid song ID');
     }
@@ -238,6 +269,11 @@ async function handleStream(rawId, req, res) {
         });
         const data = await apiResp.json();
         if (data && data.status === 'ok' && data.link) {
+            if (seekSec > 0) {
+                const ff = streamFfmpegSeek(res, data.link, seekSec);
+                req.on('close', () => ff.kill('SIGKILL'));
+                return;
+            }
             return res.redirect(302, data.link);
         }
         return res.status(502).send(`RapidAPI error: ${data?.msg || data?.status || 'failed'}`);
@@ -257,6 +293,11 @@ async function handleStream(rawId, req, res) {
     if (entry.progUrl) {
         const resolved = await scFetchJson(entry.progUrl);
         if (resolved && resolved.url) {
+            if (seekSec > 0) {
+                const ff = streamFfmpegSeek(res, resolved.url, seekSec);
+                req.on('close', () => ff.kill('SIGKILL'));
+                return;
+            }
             const upstream = await fetch(resolved.url, {
                 headers: req.headers.range ? { Range: req.headers.range } : {}
             });
@@ -283,29 +324,7 @@ async function handleStream(rawId, req, res) {
             return res.status(502).send('Stream URL unavailable');
         }
 
-        res.status(200);
-        res.setHeader('Content-Type', 'audio/mpeg');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('icy-name', 'STRP Music');
-        res.flushHeaders();
-
-        const ffmpeg = spawn('ffmpeg', [
-            '-reconnect', '1',
-            '-reconnect_streamed', '1',
-            '-reconnect_delay_max', '5',
-            '-fflags', '+nobuffer',
-            '-flags', 'low_delay',
-            '-analyzeduration', '200000',
-            '-probesize', '32768',
-            '-i', resolved.url,
-            '-f', 'mp3',
-            '-ab', '128k',
-            '-vn',
-            'pipe:1'
-        ]);
-
-        ffmpeg.stdout.pipe(res);
-        ffmpeg.stderr.on('data', () => {});
+        const ffmpeg = streamFfmpegSeek(res, resolved.url, seekSec);
         req.on('close', () => ffmpeg.kill('SIGKILL'));
         return;
     }
