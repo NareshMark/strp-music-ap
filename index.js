@@ -258,31 +258,47 @@ async function handleStream(rawId, req, res) {
         return res.status(400).send('Invalid song ID');
     }
 
-    // 1. RapidAPI YouTube MP3 (100% YouTube songs when RAPIDAPI_KEY is set)
+    // 1. RapidAPI YouTube MP3 (100% YouTube songs when RAPIDAPI_KEY is set & has quota)
     const rapidKey = (process.env.RAPIDAPI_KEY || '').trim();
     if (rapidKey) {
-        const apiResp = await fetch(`https://youtube-mp36.p.rapidapi.com/dl?id=${encodeURIComponent(id)}`, {
-            headers: {
-                'x-rapidapi-key': rapidKey,
-                'x-rapidapi-host': 'youtube-mp36.p.rapidapi.com'
+        try {
+            const apiResp = await fetch(`https://youtube-mp36.p.rapidapi.com/dl?id=${encodeURIComponent(id)}`, {
+                headers: {
+                    'x-rapidapi-key': rapidKey,
+                    'x-rapidapi-host': 'youtube-mp36.p.rapidapi.com'
+                }
+            });
+            const data = await apiResp.json();
+            if (data && data.status === 'ok' && data.link) {
+                if (seekSec > 0) {
+                    const ff = streamFfmpegSeek(res, data.link, seekSec);
+                    req.on('close', () => ff.kill('SIGKILL'));
+                    return;
+                }
+                return res.redirect(302, data.link);
             }
-        });
-        const data = await apiResp.json();
-        if (data && data.status === 'ok' && data.link) {
-            if (seekSec > 0) {
-                const ff = streamFfmpegSeek(res, data.link, seekSec);
-                req.on('close', () => ff.kill('SIGKILL'));
-                return;
-            }
-            return res.redirect(302, data.link);
+            console.warn('RapidAPI failed, falling back to SoundCloud:', data?.message || data?.msg || data?.status);
+        } catch (e) {
+            console.warn('RapidAPI error, falling back to SoundCloud:', e.message);
         }
-        return res.status(502).send(`RapidAPI error: ${data?.msg || data?.status || 'failed'}`);
     }
 
     let entry = scTrackCache.get(id);
     if (!entry) {
-        const title = ytTitleCache.get(id) || id;
-        entry = await findSoundCloudMatch(title);
+        let title = ytTitleCache.get(id);
+        if (!title && /^[a-zA-Z0-9_-]{11}$/.test(id)) {
+            try {
+                const oe = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${id}&format=json`);
+                if (oe.ok) {
+                    const j = await oe.json();
+                    if (j.title) {
+                        title = j.title;
+                        ytTitleCache.set(id, title);
+                    }
+                }
+            } catch {}
+        }
+        entry = await findSoundCloudMatch(title || id);
         if (entry) scTrackCache.set(id, entry);
     }
 
