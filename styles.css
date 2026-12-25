@@ -1,0 +1,244 @@
+:root {
+  --orange: #F97316;
+  --green: #22C55E;
+  --blue: #3B82F6;
+  --cyan: #06B6D4;
+  --yellow: #FACC15;
+  --red: #EF4444;
+  --grey: #6B7280;
+  --ring-bg: rgba(255, 255, 255, 0.18);
+  --circle-bg: rgba(15, 18, 24, 0.72);
+  --text: #F8FAFC;
+  --muted: #9AA4B2;
+  --circumference: 113.097; /* 2 * PI * 18 */
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  user-select: none;
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text);
+}
+
+.hidden { display: none !important; }
+
+/* ---------- AUTH MODAL ---------- */
+.overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(5, 7, 11, 0.72);
+  backdrop-filter: blur(8px);
+}
+
+.auth-card {
+  width: 360px;
+  padding: 28px 26px;
+  border-radius: 16px;
+  background: rgba(14, 18, 26, 0.94);
+  border: 1px solid rgba(255, 107, 0, 0.45);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.auth-logo {
+  width: 82px;
+  height: 82px;
+  border-radius: 50%;
+  object-fit: cover;
+  filter: drop-shadow(0 0 18px rgba(255, 107, 0, 0.45));
+  margin-bottom: 4px;
+}
+
+.auth-card h1 { font-size: 22px; font-weight: 800; }
+.auth-sub { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+
+#auth-form { width: 100%; display: flex; flex-direction: column; gap: 12px; }
+.input-group { display: flex; flex-direction: column; gap: 5px; }
+.input-group label { font-size: 10px; font-weight: 700; color: var(--muted); letter-spacing: 0.8px; }
+.input-group input {
+  padding: 11px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(7, 9, 13, 0.9);
+  color: var(--text);
+  font-size: 14px;
+  outline: none;
+  user-select: text;
+}
+.input-group input:focus { border-color: #FF6B00; }
+.input-group input[readonly] { color: var(--green); font-weight: 700; }
+
+.auth-error { min-height: 16px; font-size: 12px; color: var(--red); font-weight: 600; text-align: center; }
+
+.btn-primary {
+  padding: 12px;
+  border: none;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #FF6B00, #FF8F00);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(255, 107, 0, 0.35);
+}
+.btn-primary:hover { filter: brightness(1.06); }
+
+/* ---------- TOP-RIGHT SERVER LOGO ---------- */
+.server-logo {
+  position: fixed;
+  top: 16px;
+  right: 20px;
+  width: 68px;
+  height: 68px;
+  pointer-events: none;
+  filter: drop-shadow(0 4px 14px rgba(0, 0, 0, 0.6));
+}
+.server-logo img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+/* ---------- FIVEM BOTTOM-CENTER CIRCULAR RING HUD ---------- */
+.hud-dock {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+/* Standalone Seatbelt Icon (exact match to reference screenshot) */
+.seatbelt-icon {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.7));
+  transition: transform 0.22s ease, opacity 0.2s ease, width 0.22s ease, margin 0.22s ease, color 0.2s ease;
+  transform: scale(1);
+  opacity: 1;
+}
+.seatbelt-icon svg { width: 24px; height: 24px; }
+.seatbelt-icon.belt-off { color: var(--red); }
+.seatbelt-icon.belt-on { color: var(--green); }
+.seatbelt-icon.belt-on .belt-slash { display: none; }
+.seatbelt-icon.hidden-pop {
+  transform: scale(0);
+  opacity: 0;
+  width: 0;
+  margin-left: -8px;
+  overflow: hidden;
+}
+
+.ring-wrap {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--circle-bg);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.2s ease, width 0.22s ease, margin 0.22s ease;
+  transform: scale(1);
+  opacity: 1;
+}
+
+/* Smooth pop-in / auto-hide for Armour & Vehicle-only rings */
+.ring-wrap.hidden-pop {
+  transform: scale(0);
+  opacity: 0;
+  width: 0;
+  margin-left: -8px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.ring-svg {
+  width: 44px;
+  height: 44px;
+  transform: rotate(-90deg);
+}
+
+.ring-bg {
+  fill: none;
+  stroke: var(--ring-bg);
+  stroke-width: 3.4;
+}
+
+.ring-fg {
+  fill: none;
+  stroke-width: 3.4;
+  stroke-linecap: round;
+  stroke-dasharray: var(--circumference);
+  stroke-dashoffset: 0;
+  transition: stroke-dashoffset 0.22s ease, stroke 0.2s ease;
+}
+
+/* Ring colors */
+.ring-fg.hp { stroke: var(--green); }
+.ring-fg.ap { stroke: var(--blue); }
+.ring-fg.eat { stroke: var(--orange); }
+.ring-fg.drink { stroke: var(--cyan); }
+.ring-fg.fuel { stroke: #FFFFFF; }
+.ring-fg.speed { stroke: #FFFFFF; }
+
+/* Mic states */
+.ring-fg.mic-idle { stroke: var(--grey); }
+.ring-fg.mic-active { stroke: var(--yellow); filter: drop-shadow(0 0 6px rgba(250, 204, 21, 0.7)); }
+
+.ring-icon {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #FFFFFF;
+}
+
+.ring-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+#wrap-mic.speaking .ring-icon { color: var(--yellow); }
+
+/* Speed number inside circular gauge */
+.spd-circle-num {
+  font-size: 11px;
+  font-weight: 900;
+  color: #FFFFFF;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Player ID */
+.hud-id {
+  margin-left: 4px;
+  font-size: 14px;
+  font-weight: 800;
+  color: #FFFFFF;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85);
+  font-variant-numeric: tabular-nums;
+}
