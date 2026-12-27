@@ -626,6 +626,74 @@ async function streamScEntry(entry, seekSec, req, res) {
     return false;
 }
 
+// id -> { url, expiresAt }
+const ytRapidCache = new Map();
+
+async function resolveYouTubeWithRapidApi(id, rapidKey) {
+    const cached = ytRapidCache.get(id);
+    if (cached && cached.expiresAt > Date.now()) {
+        return cached.url;
+    }
+
+    // Primary: youtube-info-download-api.p.rapidapi.com
+    try {
+        const ytUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
+        const startResp = await fetchWithTimeout(
+            `https://youtube-info-download-api.p.rapidapi.com/ajax/download.php?format=mp3&url=${encodeURIComponent(ytUrl)}`,
+            {
+                headers: {
+                    'x-rapidapi-key': rapidKey,
+                    'x-rapidapi-host': 'youtube-info-download-api.p.rapidapi.com'
+                }
+            },
+            7000
+        );
+        const startData = await startResp.json();
+        if (startData && startData.success && startData.progress_url) {
+            for (let attempt = 0; attempt < 10; attempt++) {
+                const progResp = await fetchWithTimeout(startData.progress_url, {}, 5000);
+                const prog = await progResp.json();
+                if (prog && prog.success === 1 && prog.download_url) {
+                    ytRapidCache.set(id, { url: prog.download_url, expiresAt: Date.now() + 20 * 60 * 1000 });
+                    return prog.download_url;
+                }
+                if (prog && prog.text && /error|fail/i.test(prog.text)) {
+                    break;
+                }
+                await new Promise((r) => setTimeout(r, 800));
+            }
+            console.warn('RapidAPI info-download did not finish in time for', id);
+        } else {
+            console.warn('RapidAPI info-download failed:', startData?.message || startData?.text || startResp.status);
+        }
+    } catch (e) {
+        console.warn('RapidAPI info-download error:', e.message);
+    }
+
+    // Secondary: youtube-mp36.p.rapidapi.com
+    try {
+        const apiResp = await fetchWithTimeout(
+            `https://youtube-mp36.p.rapidapi.com/dl?id=${encodeURIComponent(id)}`,
+            {
+                headers: {
+                    'x-rapidapi-key': rapidKey,
+                    'x-rapidapi-host': 'youtube-mp36.p.rapidapi.com'
+                }
+            },
+            6000
+        );
+        const data = await apiResp.json();
+        if (data && data.status === 'ok' && data.link) {
+            ytRapidCache.set(id, { url: data.link, expiresAt: Date.now() + 20 * 60 * 1000 });
+            return data.link;
+        }
+        console.warn('RapidAPI mp36 failed:', data?.message || data?.msg || data?.status);
+    } catch (e) {
+        console.warn('RapidAPI mp36 error:', e.message);
+    }
+    return null;
+}
+
 async function handleStream(rawId, req, res) {
     const id = String(rawId || '').replace(/\.mp3$/i, '').trim();
     const seekSec = Math.max(0, parseInt(req.query.t || '0', 10) || 0);
@@ -663,31 +731,16 @@ async function handleStream(rawId, req, res) {
     }
 
     // Case B: YouTube Video ID (11 chars)
-    // Tier 1: RapidAPI (fast 302 redirect when RAPIDAPI_KEY is valid)
+    // Tier 1: RapidAPI (fast 302 redirect when RAPIDAPI_KEY is valid, cached 20 mins)
     const rapidKey = (process.env.RAPIDAPI_KEY || '').trim();
     if (rapidKey) {
-        try {
-            const apiResp = await fetchWithTimeout(
-                `https://youtube-mp36.p.rapidapi.com/dl?id=${encodeURIComponent(id)}`,
-                {
-                    headers: {
-                        'x-rapidapi-key': rapidKey,
-                        'x-rapidapi-host': 'youtube-mp36.p.rapidapi.com'
-                    }
-                },
-                7000
-            );
-            const data = await apiResp.json();
-            if (data && data.status === 'ok' && data.link) {
-                if (seekSec > 0) {
-                    streamFfmpeg(req, res, data.link, seekSec);
-                    return;
-                }
-                return res.redirect(302, data.link);
+        const rapidUrl = await resolveYouTubeWithRapidApi(id, rapidKey);
+        if (rapidUrl) {
+            if (seekSec > 0) {
+                streamFfmpeg(req, res, rapidUrl, seekSec);
+                return;
             }
-            console.warn('RapidAPI failed:', data?.message || data?.msg || data?.status);
-        } catch (e) {
-            console.warn('RapidAPI error:', e.message);
+            return res.redirect(302, rapidUrl);
         }
     }
 
