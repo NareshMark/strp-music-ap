@@ -568,8 +568,16 @@ app.get('/search', async (req, res) => {
             return res.type('text/plain').send(`${cleanTitle} (YT)|${ytId}`);
         }
 
-        // Song search -> SoundCloud directly so clicked song always matches played audio
-        const lines = await searchPlayableSoundCloud(query, 10);
+        // Song search -> YouTube songs (played via RapidAPI 302 redirect, with SoundCloud fallback)
+        let lines = [];
+        try {
+            lines = await searchYouTube(query, 10);
+        } catch (ytErr) {
+            console.warn('YouTube search failed, falling back to SoundCloud:', ytErr.message);
+        }
+        if (lines.length === 0) {
+            lines = await searchPlayableSoundCloud(query, 10);
+        }
         if (lines.length === 0) return res.type('text/plain').send('NONE');
         return res.type('text/plain').send(lines.join('\n'));
     } catch (err) {
