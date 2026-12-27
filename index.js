@@ -429,6 +429,122 @@ function streamFfmpeg(req, res, inputUrl, seekSec = 0) {
     res.on('close', cleanup);
 }
 
+function parseIsoDuration(iso) {
+    if (!iso || iso === 'P0D') return { text: 'LIVE', sec: 0 };
+    const match = iso.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+    if (!match) return { text: 'LIVE', sec: 0 };
+    const h = parseInt(match[1] || '0', 10);
+    const m = parseInt(match[2] || '0', 10);
+    const s = parseInt(match[3] || '0', 10);
+    const pad = (n) => (n < 10 ? `0${n}` : `${n}`);
+    const sec = h * 3600 + m * 60 + s;
+    return { text: h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`, sec };
+}
+
+function parseTextDurationSec(durText) {
+    const parts = String(durText || '').split(':').map((x) => parseInt(x, 10));
+    if (parts.some(Number.isNaN)) return 0;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return 0;
+}
+
+async function searchYouTube(query, limit = 10) {
+    const apiKey = (process.env.YOUTUBE_API_KEY || '').trim();
+    if (apiKey) {
+        const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=15&q=${encodeURIComponent(query)}&key=${encodeURIComponent(apiKey)}`;
+        const resp = await fetchWithTimeout(searchUrl, {}, 8000);
+        const data = await resp.json();
+        if (!resp.ok) {
+            throw new Error(`YouTube Data API error: ${data?.error?.message || `HTTP ${resp.status}`}`);
+        }
+        const items = (data.items || []).filter((item) => item.id && item.id.videoId);
+        if (items.length === 0) return [];
+
+        const ids = items.map((item) => item.id.videoId).join(',');
+        const durMap = new Map();
+        try {
+            const vResp = await fetchWithTimeout(
+                `https://www.googleapis.com/youtube/v3/videos?part=contentDetails&id=${encodeURIComponent(ids)}&key=${encodeURIComponent(apiKey)}`,
+                {},
+                6000
+            );
+            if (vResp.ok) {
+                const vData = await vResp.json();
+                for (const v of vData.items || []) {
+                    durMap.set(v.id, parseIsoDuration(v.contentDetails?.duration));
+                }
+            }
+        } catch {}
+
+        const mapped = items.map((item) => {
+            const videoId = item.id.videoId;
+            const rawTitle = item.snippet?.title || 'Unknown';
+            const dur = durMap.get(videoId) || { text: 'LIVE', sec: 0 };
+            ytTitleCache.set(videoId, rawTitle);
+            return {
+                id: videoId,
+                title: sanitizeTitle(rawTitle, 54),
+                durText: dur.text,
+                sec: dur.sec
+            };
+        });
+        const normal = mapped.filter((v) => v.sec > 30 && v.sec <= 900);
+        const picked = (normal.length >= 3 ? normal : mapped).slice(0, limit);
+        return picked.map((v) => `${v.title} (${v.durText})|${v.id}`);
+    }
+
+    const resp = await fetchWithTimeout('https://www.youtube.com/youtubei/v1/search', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        },
+        body: JSON.stringify({
+            context: {
+                client: {
+                    clientName: 'WEB',
+                    clientVersion: '2.20240726.00.00',
+                    hl: 'en',
+                    gl: 'IN'
+                }
+            },
+            query
+        })
+    }, 8000);
+
+    if (!resp.ok) throw new Error(`YT search HTTP ${resp.status}`);
+    const data = await resp.json();
+
+    const sections = data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+    const items = [];
+    for (const sec of sections) {
+        const list = sec?.itemSectionRenderer?.contents || [];
+        for (const entry of list) {
+            if (entry.videoRenderer && entry.videoRenderer.videoId) {
+                items.push(entry.videoRenderer);
+            }
+        }
+    }
+
+    const mapped = items.map((v) => {
+        const rawTitle = (v.title?.runs || []).map((r) => r.text).join('') || 'Unknown';
+        const durText = v.lengthText?.simpleText || 'LIVE';
+        const sec = parseTextDurationSec(durText);
+        ytTitleCache.set(v.videoId, rawTitle);
+        return {
+            id: v.videoId,
+            title: sanitizeTitle(rawTitle, 54),
+            durText,
+            sec
+        };
+    });
+
+    const normal = mapped.filter((v) => v.sec > 30 && v.sec <= 900);
+    const picked = (normal.length >= 3 ? normal : mapped).slice(0, limit);
+    return picked.map((v) => `${v.title} (${v.durText})|${v.id}`);
+}
+
 // ============================================================
 // 4. Routes: /search, /stream, /play/:id
 // ============================================================
@@ -452,8 +568,16 @@ app.get('/search', async (req, res) => {
             return res.type('text/plain').send(`${cleanTitle} (YT)|${ytId}`);
         }
 
-        // Regular song search -> ONLY return verified playable SoundCloud songs
-        const lines = await searchPlayableSoundCloud(query, 10);
+        // Song search -> YouTube songs first (with SoundCloud fallback if YouTube search fails)
+        let lines = [];
+        try {
+            lines = await searchYouTube(query, 10);
+        } catch (ytErr) {
+            console.warn('YouTube search failed, falling back to SoundCloud:', ytErr.message);
+        }
+        if (lines.length === 0) {
+            lines = await searchPlayableSoundCloud(query, 10);
+        }
         if (lines.length === 0) return res.type('text/plain').send('NONE');
         return res.type('text/plain').send(lines.join('\n'));
     } catch (err) {
